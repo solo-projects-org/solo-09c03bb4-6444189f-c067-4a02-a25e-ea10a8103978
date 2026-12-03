@@ -83,6 +83,43 @@ CREATE TABLE IF NOT EXISTS coverage_snapshot (
 );
 CREATE INDEX IF NOT EXISTS idx_snapshot_lookup
     ON coverage_snapshot (session_id, version);
+
+-- Historical backfill jobs: one per (session, station, the station's own
+-- submitted report version).  A job stays in 'collecting' while detail rows
+-- are missing or fail the coverage cross-check, and flips to 'archived'
+-- exactly when every ledger seq [0, expected_count) is present and the
+-- coverage merged from the detail equals that station's old snapshot.
+-- Backfill writes never touch sessions/exposures/coverage/data_versions:
+-- current exposures, version numbers and past analyses stay untouched.
+CREATE TABLE IF NOT EXISTS backfill_jobs (
+    session_id      TEXT NOT NULL,
+    station_id      TEXT NOT NULL,
+    report_version  INTEGER NOT NULL,
+    expected_count  INTEGER NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('collecting', 'archived')),
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    archived_at_ms  INTEGER,
+    PRIMARY KEY (session_id, station_id, report_version)
+);
+
+-- Backfilled raw exposure detail carrying the ORIGINAL ledger seq number.
+-- Re-sending the same seq upserts the row (correction before archiving,
+-- idempotent identical resend) instead of inserting a duplicate.
+CREATE TABLE IF NOT EXISTS backfill_exposures (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL,
+    station_id     TEXT NOT NULL,
+    report_version INTEGER NOT NULL,
+    seq            INTEGER NOT NULL,
+    start_ms       INTEGER NOT NULL,
+    duration_ms    INTEGER NOT NULL,
+    end_ms         INTEGER NOT NULL,
+    updated_at_ms  INTEGER NOT NULL,
+    UNIQUE (session_id, station_id, report_version, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_backfill_exposures_lookup
+    ON backfill_exposures (session_id, station_id, report_version, seq);
 """
 
 

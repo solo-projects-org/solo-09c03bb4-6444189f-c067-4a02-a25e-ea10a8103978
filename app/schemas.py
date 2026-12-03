@@ -58,6 +58,94 @@ class ReportBody(BaseModel):
     exposures: list[ExposureIn] = Field(default_factory=list)
 
 
+# ---------------------------------------------------------------------------
+# Historical backfill (archival of the original per-seq exposure detail)
+# ---------------------------------------------------------------------------
+
+
+class BackfillExposureIn(BaseModel):
+    """One backfilled exposure carrying its ORIGINAL ledger seq number.
+
+    Seq numbers start at 0 and must be non-negative; they identify the ledger
+    row so that re-sending the same seq corrects it instead of duplicating it.
+    The interval itself follows the same half-open convention as normal
+    reporting (exactly one of ``duration_ms`` / ``end_ms``).
+    """
+
+    seq: int = Field(..., ge=0, description="Original ledger seq number, starting at 0.")
+    start_ms: int = Field(..., description="Exposure start instant, integer ms (inclusive).")
+    duration_ms: int | None = Field(
+        default=None, gt=0, description="Positive exposure duration in integer ms."
+    )
+    end_ms: int | None = Field(
+        default=None, description="Exposure end instant in integer ms (exclusive)."
+    )
+
+    @model_validator(mode="after")
+    def _validate_interval(self) -> "BackfillExposureIn":
+        if (self.duration_ms is None) == (self.end_ms is None):
+            raise ValueError("exactly one of 'duration_ms' or 'end_ms' must be provided")
+        if self.end_ms is not None and self.end_ms <= self.start_ms:
+            raise ValueError("'end_ms' must be strictly greater than 'start_ms'")
+        return self
+
+    @property
+    def duration_resolved(self) -> int:
+        if self.duration_ms is not None:
+            return self.duration_ms
+        assert self.end_ms is not None
+        return self.end_ms - self.start_ms
+
+    @property
+    def end_resolved(self) -> int:
+        return self.start_ms + self.duration_resolved
+
+
+class BackfillSubmissionBody(BaseModel):
+    """One batch of backfilled detail rows for one (session, station, version).
+
+    Every row carries its original seq; duplicate seqs inside one batch are
+    rejected (422) rather than silently overwritten, because an ambiguous batch
+    must not leave unclear which row the archivist meant.  An empty batch is
+    rejected as well.
+    """
+
+    report_version: int = Field(
+        ..., ge=1, description="The station's own submitted report version being reconstructed."
+    )
+    exposures: list[BackfillExposureIn] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_seq_in_batch(self) -> "BackfillSubmissionBody":
+        seqs = [item.seq for item in self.exposures]
+        if len(set(seqs)) != len(seqs):
+            raise ValueError("duplicate seq values inside one backfill batch are not allowed")
+        return self
+
+
+class BackfillExposureOut(BaseModel):
+    seq: int
+    start_ms: int
+    duration_ms: int
+    end_ms: int
+
+
+class BackfillSubmissionOut(BaseModel):
+    session_id: str
+    station_id: str
+    report_version: int
+    status: str
+    expected_count: int
+    received_count: int
+    missing_seqs: list[int]
+    coverage_matches_snapshot: bool
+    coverage_mismatch: bool
+    rejected: bool
+    reason: str | None = None
+    upserted_seqs: list[int]
+    received_seqs: list[int]
+
+
 class AnalysisSpec(BaseModel):
     """Analyst-specified query: closed start range, positive duration, min stations."""
 
@@ -180,3 +268,35 @@ class SessionSummaryOut(BaseModel):
 class SessionDetailOut(SessionSummaryOut):
     stations: list[StationSummaryOut]
     versions: list[VersionRecordOut]
+
+
+class BackfillJobSummaryOut(BaseModel):
+    session_id: str
+    station_id: str
+    report_version: int
+    status: str
+    expected_count: int
+    received_count: int
+    missing_seqs: list[int]
+    coverage_matches_snapshot: bool
+    created_at_ms: int
+    updated_at_ms: int
+    archived_at_ms: int | None = None
+
+
+class BackfillArchiveOut(BaseModel):
+    session_id: str
+    station_id: str
+    report_version: int
+    status: str
+    expected_count: int
+    received_count: int
+    missing_seqs: list[int]
+    coverage_matches_snapshot: bool
+    created_at_ms: int
+    updated_at_ms: int
+    archived_at_ms: int | None = None
+    # Full detail is exposed ONLY for an archived job; collecting jobs never
+    # expose a partial detail set (exposures is None until archived).
+    exposures: list[BackfillExposureOut] | None = None
+    reason: str | None = None

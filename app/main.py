@@ -18,13 +18,17 @@ from typing import Any
 from fastapi import Depends, FastAPI, Path, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import service
+from . import backfill, service
 from .db import connect, init_db
 from .schemas import (
     AnalysisOut,
     AnalysisRequest,
     AnalysisSpec,
     AnalysisWithSession,
+    BackfillArchiveOut,
+    BackfillJobSummaryOut,
+    BackfillSubmissionBody,
+    BackfillSubmissionOut,
     BatchAnalysisOut,
     BatchAnalysisRequest,
     CorrectionBody,
@@ -69,6 +73,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
             content={"error": {"code": "NOT_FOUND", "message": str(exc)}},
         )
 
+    @app.exception_handler(backfill.BackfillSeqError)
+    async def backfill_seq_handler(_request: Request, exc: backfill.BackfillSeqError):
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"code": "SEQ_OUT_OF_RANGE", "message": str(exc)}},
+        )
+
+    @app.exception_handler(backfill.ArchivedVariantError)
+    async def archived_variant_handler(
+        _request: Request, exc: backfill.ArchivedVariantError
+    ):
+        return JSONResponse(
+            status_code=409,
+            content={"error": {"code": "ARCHIVE_CLOSED_VARIANT", "message": str(exc)}},
+        )
+
     @app.get("/healthz", tags=["meta"])
     def healthz(request: Request) -> dict[str, Any]:
         conn = connect(request.app.state.db_path)
@@ -96,6 +116,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "POST /api/v1/sessions/{session_id}/opportunities",
                 "POST /api/v1/sessions/{session_id}/analyses/batch",
                 "POST /api/v1/analyses",
+                "PUT  /api/v1/sessions/{session_id}/stations/{station_id}/backfills/{report_version}",
+                "GET  /api/v1/sessions/{session_id}/stations/{station_id}/backfills/{report_version}",
+                "GET  /api/v1/sessions/{session_id}/backfills",
             ],
         }
 
@@ -223,6 +246,67 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not versions:
             raise service.NotFoundError(f"session {session_id!r} does not exist")
         return {"session_id": session_id, "versions": versions}
+
+    # ------------------------------------------------------------------
+    # Historical backfill (per-seq detail reconstruction)
+    # ------------------------------------------------------------------
+
+    @app.put(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/backfills/{report_version}",
+        response_model=BackfillSubmissionOut,
+        tags=["backfill"],
+        summary="分批补交带原序号的历史曝光明细（同序号重送为更正，不重复计数）",
+    )
+    def put_backfill_batch(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        report_version: int = Path(..., ge=1, description="本站当时的报送版号"),
+        body: BackfillSubmissionBody = ...,
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        # Path version and body version must name the same report.
+        if body.report_version != report_version:
+            from fastapi import HTTPException
+
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"report_version in body ({body.report_version}) does not "
+                    f"match the path ({report_version})"
+                ),
+            )
+        return backfill.submit_backfill_batch(
+            conn, session_id, station_id, report_version, body.exposures
+        )
+
+    @app.get(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/backfills/{report_version}",
+        response_model=BackfillArchiveOut,
+        tags=["backfill"],
+        summary="查档：归档后返回整份明细，收集中只报缺件/覆盖核对状态",
+    )
+    def get_backfill_archive(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        report_version: int = Path(..., ge=1),
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        return backfill.get_backfill_archive(
+            conn, session_id, station_id, report_version
+        )
+
+    @app.get(
+        "/api/v1/sessions/{session_id}/backfills",
+        response_model=dict,
+        tags=["backfill"],
+        summary="列出某场次全部补档作业（只给汇总状态，不含明细）",
+    )
+    def list_backfills(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        jobs = backfill.list_backfill_jobs(conn, session_id)
+        return {"session_id": session_id, "jobs": jobs}
 
     # ------------------------------------------------------------------
     # Analysis

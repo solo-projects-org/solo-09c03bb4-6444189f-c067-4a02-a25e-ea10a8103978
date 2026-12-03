@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from typing import Any
 
 from .coverage import qualifying_start_runs, run_to_interval_dict
@@ -12,6 +13,23 @@ from .schemas import AnalysisSpec, ExposureIn
 
 class NotFoundError(Exception):
     """Requested session/version does not exist."""
+
+
+@contextmanager
+def read_transaction(conn: sqlite3.Connection):
+    """Run read-only use cases inside ONE deferred transaction.
+
+    Connections run in autocommit mode (``isolation_level=None``), so without
+    this wrapper two SELECTs in one use case could straddle a concurrent write
+    commit and pair a stale head version with newer coverage rows.  A deferred
+    ``BEGIN`` makes SQLite (in WAL mode) take one read snapshot at the first
+    SELECT and hold it until ``COMMIT``; readers never block writers.
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("COMMIT")
 
 
 def now_ms() -> int:
@@ -196,45 +214,10 @@ def run_analysis(
     version: int | None = None,
 ) -> dict[str, Any]:
     """Compute qualifying runs for one parameter set from committed coverage."""
-    head, served, pinned, groups, segment_count = _load_coverage(
-        conn, session_id, version
-    )
-    runs = qualifying_start_runs(
-        list(groups.values()),
-        spec.start_from_ms,
-        spec.start_to_ms,
-        spec.duration_ms,
-        spec.min_stations,
-    )
-    intervals = [run_to_interval_dict(run) for run in runs]
-    total_ms = sum(item["length_ms"] for item in intervals)
-    return {
-        "session_id": session_id,
-        "head_version": head,
-        "served_version": served,
-        "pinned": pinned,
-        "params": spec.model_dump(),
-        "station_count": len(groups),
-        "coverage_segment_count": segment_count,
-        "candidate_start_count": spec.start_to_ms - spec.start_from_ms + 1,
-        "intervals": intervals,
-        "total_ms": total_ms,
-        "qualified_start_count": total_ms,
-    }
-
-
-def run_analysis_batch(
-    conn: sqlite3.Connection,
-    session_id: str,
-    specs: list[AnalysisSpec],
-    version: int | None = None,
-) -> dict[str, Any]:
-    """Run many parameter re-checks against a single coverage read/snapshot."""
-    head, served, pinned, groups, segment_count = _load_coverage(
-        conn, session_id, version
-    )
-    results: list[dict[str, Any]] = []
-    for spec in specs:
+    with read_transaction(conn):
+        head, served, pinned, groups, segment_count = _load_coverage(
+            conn, session_id, version
+        )
         runs = qualifying_start_runs(
             list(groups.values()),
             spec.start_from_ms,
@@ -244,28 +227,65 @@ def run_analysis_batch(
         )
         intervals = [run_to_interval_dict(run) for run in runs]
         total_ms = sum(item["length_ms"] for item in intervals)
-        results.append(
-            {
-                "session_id": session_id,
-                "head_version": head,
-                "served_version": served,
-                "pinned": pinned,
-                "params": spec.model_dump(),
-                "station_count": len(groups),
-                "coverage_segment_count": segment_count,
-                "candidate_start_count": spec.start_to_ms - spec.start_from_ms + 1,
-                "intervals": intervals,
-                "total_ms": total_ms,
-                "qualified_start_count": total_ms,
-            }
+        return {
+            "session_id": session_id,
+            "head_version": head,
+            "served_version": served,
+            "pinned": pinned,
+            "params": spec.model_dump(),
+            "station_count": len(groups),
+            "coverage_segment_count": segment_count,
+            "candidate_start_count": spec.start_to_ms - spec.start_from_ms + 1,
+            "intervals": intervals,
+            "total_ms": total_ms,
+            "qualified_start_count": total_ms,
+        }
+
+
+def run_analysis_batch(
+    conn: sqlite3.Connection,
+    session_id: str,
+    specs: list[AnalysisSpec],
+    version: int | None = None,
+) -> dict[str, Any]:
+    """Run many parameter re-checks against a single coverage read/snapshot."""
+    with read_transaction(conn):
+        head, served, pinned, groups, segment_count = _load_coverage(
+            conn, session_id, version
         )
-    return {
-        "session_id": session_id,
-        "head_version": head,
-        "served_version": served,
-        "pinned": pinned,
-        "results": results,
-    }
+        results: list[dict[str, Any]] = []
+        for spec in specs:
+            runs = qualifying_start_runs(
+                list(groups.values()),
+                spec.start_from_ms,
+                spec.start_to_ms,
+                spec.duration_ms,
+                spec.min_stations,
+            )
+            intervals = [run_to_interval_dict(run) for run in runs]
+            total_ms = sum(item["length_ms"] for item in intervals)
+            results.append(
+                {
+                    "session_id": session_id,
+                    "head_version": head,
+                    "served_version": served,
+                    "pinned": pinned,
+                    "params": spec.model_dump(),
+                    "station_count": len(groups),
+                    "coverage_segment_count": segment_count,
+                    "candidate_start_count": spec.start_to_ms - spec.start_from_ms + 1,
+                    "intervals": intervals,
+                    "total_ms": total_ms,
+                    "qualified_start_count": total_ms,
+                }
+            )
+        return {
+            "session_id": session_id,
+            "head_version": head,
+            "served_version": served,
+            "pinned": pinned,
+            "results": results,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -273,110 +293,115 @@ def run_analysis_batch(
 # ---------------------------------------------------------------------------
 
 def list_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT s.session_id, s.created_at_ms, s.data_version,
-               COALESCE(v.updated_at_ms, s.created_at_ms) AS updated_at_ms,
-               (SELECT COUNT(*) FROM stations st WHERE st.session_id = s.session_id)
-                   AS station_count,
-               (SELECT COUNT(*) FROM exposures e WHERE e.session_id = s.session_id)
-                   AS exposure_count,
-               (SELECT COUNT(*) FROM coverage c WHERE c.session_id = s.session_id)
-                   AS coverage_segment_count
-        FROM sessions s
-        LEFT JOIN (
-            SELECT session_id, MAX(committed_at_ms) AS updated_at_ms
-            FROM data_versions GROUP BY session_id
-        ) v ON v.session_id = s.session_id
-        ORDER BY s.created_at_ms, s.session_id
-        """
-    ).fetchall()
-    return [dict(r) for r in rows]
+    with read_transaction(conn):
+        rows = conn.execute(
+            """
+            SELECT s.session_id, s.created_at_ms, s.data_version,
+                   COALESCE(v.updated_at_ms, s.created_at_ms) AS updated_at_ms,
+                   (SELECT COUNT(*) FROM stations st WHERE st.session_id = s.session_id)
+                       AS station_count,
+                   (SELECT COUNT(*) FROM exposures e WHERE e.session_id = s.session_id)
+                       AS exposure_count,
+                   (SELECT COUNT(*) FROM coverage c WHERE c.session_id = s.session_id)
+                       AS coverage_segment_count
+            FROM sessions s
+            LEFT JOIN (
+                SELECT session_id, MAX(committed_at_ms) AS updated_at_ms
+                FROM data_versions GROUP BY session_id
+            ) v ON v.session_id = s.session_id
+            ORDER BY s.created_at_ms, s.session_id
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def get_session_detail(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] | None:
-    summary = conn.execute(
-        """
-        SELECT s.session_id, s.created_at_ms, s.data_version,
-               COALESCE(v.updated_at_ms, s.created_at_ms) AS updated_at_ms,
-               (SELECT COUNT(*) FROM stations st WHERE st.session_id = s.session_id)
-                   AS station_count,
-               (SELECT COUNT(*) FROM exposures e WHERE e.session_id = s.session_id)
-                   AS exposure_count,
-               (SELECT COUNT(*) FROM coverage c WHERE c.session_id = s.session_id)
-                   AS coverage_segment_count
-        FROM sessions s
-        LEFT JOIN (
-            SELECT session_id, MAX(committed_at_ms) AS updated_at_ms
-            FROM data_versions GROUP BY session_id
-        ) v ON v.session_id = s.session_id
-        WHERE s.session_id = ?
-        """,
-        (session_id,),
-    ).fetchone()
-    if summary is None:
-        return None
+    with read_transaction(conn):
+        summary = conn.execute(
+            """
+            SELECT s.session_id, s.created_at_ms, s.data_version,
+                   COALESCE(v.updated_at_ms, s.created_at_ms) AS updated_at_ms,
+                   (SELECT COUNT(*) FROM stations st WHERE st.session_id = s.session_id)
+                       AS station_count,
+                   (SELECT COUNT(*) FROM exposures e WHERE e.session_id = s.session_id)
+                       AS exposure_count,
+                   (SELECT COUNT(*) FROM coverage c WHERE c.session_id = s.session_id)
+                       AS coverage_segment_count
+            FROM sessions s
+            LEFT JOIN (
+                SELECT session_id, MAX(committed_at_ms) AS updated_at_ms
+                FROM data_versions GROUP BY session_id
+            ) v ON v.session_id = s.session_id
+            WHERE s.session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        if summary is None:
+            return None
 
-    stations = conn.execute(
-        """
-        SELECT st.station_id,
-               (SELECT COUNT(*) FROM exposures e
-                 WHERE e.session_id = st.session_id AND e.station_id = st.station_id)
-                   AS exposure_count,
-               (SELECT COUNT(*) FROM coverage c
-                 WHERE c.session_id = st.session_id AND c.station_id = st.station_id)
-                   AS coverage_segment_count
-        FROM stations st WHERE st.session_id = ? ORDER BY st.station_id
-        """,
-        (session_id,),
-    ).fetchall()
-    versions = conn.execute(
-        """
-        SELECT version, station_id, committed_at_ms, exposure_count,
-               coverage_segment_count
-        FROM data_versions WHERE session_id = ? ORDER BY version
-        """,
-        (session_id,),
-    ).fetchall()
+        stations = conn.execute(
+            """
+            SELECT st.station_id,
+                   (SELECT COUNT(*) FROM exposures e
+                     WHERE e.session_id = st.session_id AND e.station_id = st.station_id)
+                       AS exposure_count,
+                   (SELECT COUNT(*) FROM coverage c
+                     WHERE c.session_id = st.session_id AND c.station_id = st.station_id)
+                       AS coverage_segment_count
+            FROM stations st WHERE st.session_id = ? ORDER BY st.station_id
+            """,
+            (session_id,),
+        ).fetchall()
+        versions = conn.execute(
+            """
+            SELECT version, station_id, committed_at_ms, exposure_count,
+                   coverage_segment_count
+            FROM data_versions WHERE session_id = ? ORDER BY version
+            """,
+            (session_id,),
+        ).fetchall()
 
-    detail = dict(summary)
-    detail["stations"] = [dict(r) for r in stations]
-    detail["versions"] = [dict(r) for r in versions]
-    return detail
+        detail = dict(summary)
+        detail["stations"] = [dict(r) for r in stations]
+        detail["versions"] = [dict(r) for r in versions]
+        return detail
 
 
 def list_exposures(
     conn: sqlite3.Connection, session_id: str, station_id: str
 ) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT seq, start_ms, duration_ms, end_ms FROM exposures "
-        "WHERE session_id = ? AND station_id = ? ORDER BY seq, start_ms",
-        (session_id, station_id),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    with read_transaction(conn):
+        rows = conn.execute(
+            "SELECT seq, start_ms, duration_ms, end_ms FROM exposures "
+            "WHERE session_id = ? AND station_id = ? ORDER BY seq, start_ms",
+            (session_id, station_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def list_coverage(
     conn: sqlite3.Connection, session_id: str, station_id: str
 ) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT seg_index, start_ms, end_ms FROM coverage "
-        "WHERE session_id = ? AND station_id = ? ORDER BY seg_index",
-        (session_id, station_id),
-    ).fetchall()
-    out = []
-    for r in rows:
-        item = dict(r)
-        item["length_ms"] = int(r["end_ms"]) - int(r["start_ms"])
-        out.append(item)
-    return out
+    with read_transaction(conn):
+        rows = conn.execute(
+            "SELECT seg_index, start_ms, end_ms FROM coverage "
+            "WHERE session_id = ? AND station_id = ? ORDER BY seg_index",
+            (session_id, station_id),
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["length_ms"] = int(r["end_ms"]) - int(r["start_ms"])
+            out.append(item)
+        return out
 
 
 def list_versions(conn: sqlite3.Connection, session_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT version, station_id, committed_at_ms, exposure_count, "
-        "coverage_segment_count FROM data_versions "
-        "WHERE session_id = ? ORDER BY version",
-        (session_id,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    with read_transaction(conn):
+        rows = conn.execute(
+            "SELECT version, station_id, committed_at_ms, exposure_count, "
+            "coverage_segment_count FROM data_versions "
+            "WHERE session_id = ? ORDER BY version",
+            (session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
